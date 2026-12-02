@@ -1,0 +1,132 @@
+# Error Spike
+
+A Claude Code and Codex skill that compares a Hostname's 5xx (or 4xx) error rate against a baseline from the same UTC hour of day in the previous week. It answers separately whether the rate rose above its reference level and whether it crossed an impact threshold, and reports when, by how much, which response codes appeared, and which CP codes were affected.
+
+The skill only reports. Every call is a read; it changes nothing on the Account.
+
+## Requirements
+
+- **The Akamai MCP Server** connected to Claude Code or Codex, on the Account that serves the Hostname.
+- **Reporting** access (the `delivery/traffic/current` report) for the connection's API client.
+- Nothing to install locally. `scripts/spike_record.py` runs inside the Akamai MCP Server's own `execute` sandbox. If the server exposes tools directly, the agent follows the script as a spec.
+
+## What the data can and can't say
+
+- Traffic is reported per **requested Hostname**, in 5-minute, hourly or daily buckets, for the last **92 days**.
+- **Recent data is incomplete.** Akamai's target is 95% complete within 15 minutes and 99% within 6 hours. The script excludes the last 15 minutes and marks anything in the last 6 hours as provisional.
+- **A bucket with no rows** can mean data is missing or that there was no traffic. The report can't distinguish them. A bucket with rows but no error row means zero errors.
+- **No URL breakdown.** The Akamai MCP Server exposes no URL reports, so the skill breaks errors down by response code and CP code, not by URL. For one failing request, use the error-investigation skill with its Reference ID.
+- **Edge and origin hits are separate aggregate counts.** The report doesn't match a failed request from a client to an origin request. It can't show whether a failed request reached the origin, or which side produced the error code.
+
+## Install
+
+A skill is a folder containing a `SKILL.md`. Put this folder, `error-spike/`, where your agent looks for skills. A symlink to a clone of this repo keeps the skill updated with `git pull`.
+
+```sh
+git clone https://github.com/pmedranos/akamai-mcp.git
+cd akamai-mcp
+```
+
+### Claude Code
+
+Pick one scope:
+
+```sh
+# Every project, for your user only
+mkdir -p ~/.claude/skills
+ln -s "$PWD/skills/error-spike" ~/.claude/skills/error-spike
+
+# One project, shared with everyone who works in it
+mkdir -p /path/to/project/.claude/skills
+ln -s "$PWD/skills/error-spike" /path/to/project/.claude/skills/error-spike
+```
+
+Use `cp -R` instead of `ln -s` if you don't want a link back to the clone. Restart Claude Code, or start a new session, then check that `/error-spike` appears in the `/` menu.
+
+### Codex
+
+```sh
+mkdir -p ~/.codex/skills
+ln -s "$PWD/skills/error-spike" ~/.codex/skills/error-spike
+```
+
+Restart Codex. `agents/openai.yaml` supplies the display name, the default prompt and the MCP dependency.
+
+### Connect the Akamai MCP Server
+
+The Akamai MCP Server is in private beta, so ask your Akamai contact for its URL and credentials. Then register it as a remote MCP server named **`akamai-mcp`**:
+
+- **Claude Code:** `claude mcp add --transport http akamai-mcp <server-url>`. Run `/mcp` to check that it's connected.
+- **Codex:** add it to `~/.codex/config.toml`:
+
+  ```toml
+  [mcp_servers.akamai-mcp]
+  url = "<server-url>"
+  ```
+
+> **Use the server name `akamai-mcp`.** In `agents/openai.yaml`, the skill declares its MCP dependency by server name (`value: "akamai-mcp"`). Codex matches that name against the `[mcp_servers.<name>]` entries in `config.toml`. If you register the server under another name, either rename the entry to `akamai-mcp` or change `value` in `agents/openai.yaml` to your name.
+>
+> Claude Code doesn't read `agents/openai.yaml`, and `SKILL.md` refers to the server's tools, not its name. Any name works there, but `akamai-mcp` keeps both agents consistent.
+
+## Usage
+
+```text
+/error-spike www.example.com
+```
+
+- **Window.** By default, the skill checks the last 24 hours. Add "last N hours" or "last N days" to look further back. The bucket size follows from the window length: up to 2 days → 5 minutes, up to 14 → hourly, longer → daily.
+- **5xx or 4xx.** By default, the skill tracks 5xx errors. Add the word `4xx` to track 4xx instead.
+- **In Codex**, mention `$error-spike` and name the Hostname.
+
+A reference baseline is built from the 7 days before the window, in 5-minute buckets, per UTC hour of day. If the reference has fewer than 24 hours of traffic, the result is `inconclusive`.
+
+## How it works
+
+For each UTC hour of day (with the hours either side), the script estimates a baseline error rate from the 7 days before the window, at 5-minute resolution: the request-weighted median rate. An hour seen on fewer than 3 days uses the all-hours baseline instead. Daily windows use one all-hours baseline. It compares the analyzed window's buckets to the baseline for the same hour:
+
+- **Elevated:** the error rate is at least 2× the baseline **and** the bucket has at least 1,000 errors or 0.2% of that hour's normal requests per bucket, whichever is larger. On a small Hostname that floor is capped at 10% of the normal requests, so an outage still counts, and it never drops below 50 errors, so a few stray errors on a tiny Hostname don't. The record gives the floor as a share of normal requests, and the analysis says so when it is high.
+- **Impact:** elevated, and the error rate is at least 1 percentage point above the baseline.
+
+The analysis gives four conclusions:
+
+| Conclusion | Meaning |
+|---|---|
+| `impact_threshold_crossed` | The rate rose above its reference level **and** crossed the impact threshold. |
+| `elevated_below_impact_threshold` | The rate rose above its reference level but didn't cross the impact threshold. Never "normal" or "no spike". |
+| `no_increase_detected` | No bucket met the elevation test. |
+| `inconclusive` | No reliable baseline: the reference has fewer than 24 hours of traffic, or a given reference period overlaps the window. |
+
+An hourly or daily window rarely ends on a bucket boundary. Its last, partial bucket is filled from 5-minute data up to the freshness cut, so the most recent stretch, often the one that matters, is analyzed rather than dropped.
+
+The skill budgets at most 3 investigation runs (one main, up to 2 follow-ups), each with up to 6 report queries. Follow-up runs refine an episode: a zoom at 5-minute resolution if hourly or daily coarsens a burst, or a widen if the rise began before the analyzed window. If the conclusion is inconclusive, no follow-ups are run.
+
+## Tuning the thresholds
+
+If the user asks for different elevation or impact thresholds, the agent edits the `POLICY` block in `scripts/spike_record.py`:
+
+- `ELEVATED_FACTOR`: the multiplier against the baseline (default 2.0).
+- `MIN_ERRORS`: the floor for small-traffic Hostnames (default 1,000 errors).
+- `ERROR_FLOOR_SHARE`: the share of the hour's normal requests (default 0.002, or 0.2%).
+- `FLOOR_CAP_SHARE`: the floor never exceeds this share of the hour's normal requests (default 0.1, or 10%).
+- `ABSOLUTE_MIN_ERRORS`: the floor never goes below this count (default 50).
+- `IMPACT_DELTA_PCT`: the percentage-point buffer above the baseline (default 1.0).
+
+Say in the analysis what changed. The script's other values are internal tuning and should not be changed without understanding the data quality tradeoffs.
+
+## Testing
+
+Run the test suite from the repo root:
+
+```sh
+python3 -m unittest tests.test_error_spike -v
+```
+
+Tests use a fake `call_tool` that serves synthetic traffic models. Each test case controls what the report contains and verifies the script's logic. When editing the script, run the tests to catch regressions.
+
+## Files
+
+| File | Purpose |
+|---|---|
+| `SKILL.md` | The instructions the agent follows: gather the facts, analyze them, decide on follow-ups, format the output. |
+| `scripts/spike_record.py` | Builds the spike record inside the Akamai MCP Server's `execute` sandbox. Only its five marked input lines are edited per run. |
+| `agents/openai.yaml` | Codex metadata: display name, default prompt, MCP dependency on the server named `akamai-mcp`. |
