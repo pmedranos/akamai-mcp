@@ -11,7 +11,7 @@ The skill only diagnoses. Every call it makes is a read, and it changes nothing 
 
 - **The Akamai MCP Server** connected to Claude Code or Codex, on the Account that served the failed request.
 - **Edge Diagnostics** (error translation) access for the connection's API client.
-- *Optional:* read access to **App & API Protector**. It adds the Security Configuration, policy and rule names to WAF blocks. Without it, those blocks still carry the IDs.
+- *Optional:* read access to **App & API Protector**. It adds the Security Configuration, policy and rule names to WAF blocks. Without it, those blocks still carry the IDs, and `waf.lookup_error` records why the names and the network check are missing.
 
 You don't need to install anything locally. `scripts/case_record.py` runs inside the Akamai MCP Server's own `execute` sandbox. If the server exposes its tools directly instead, the agent follows the script as a spec.
 
@@ -84,8 +84,18 @@ Reference IDs translate for **48 hours** only, so run the skill soon after the e
 | `EXPIRED` | The ID is older than 48 h. | Reproduce the error and use the new Reference ID. |
 | `NO_LOGS` (`not.found.logs.rotated`) | The translation finished, but Akamai's logs weren't readable yet. This is common for very recent errors. | Run the skill again later with the same ID while it's within 48 h. |
 | `NO_LOGS` (another type) | Edge Diagnostics found no log lines for the request. | Reproduce the error and use the new Reference ID. |
-| `IN_PROGRESS` | The translation is still running. | The skill polls again; it never restarts the translation. |
+| `IN_PROGRESS` | The translation is still running. | The skill polls again, up to 5 times; it never restarts the translation. After that it gives you the `request_id` to check later. |
 | `FAILURE`/`REJECTED` with 403 | Another Account served the request, or the API client lacks Edge Diagnostics access. | Connect the right Account, or grant Edge Diagnostics access. |
+
+## Testing
+
+Run the test suite from the repo root:
+
+```sh
+python3 -m unittest tests.test_error_investigation -v
+```
+
+Tests use a fake `call_tool` that serves Edge Diagnostics and App & API Protector responses, and a fake clock, so polling is checked without waiting. When editing the script, run the tests to catch regressions.
 
 ## Files
 

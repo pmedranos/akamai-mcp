@@ -22,7 +22,7 @@ Check these when a call fails:
 
 ## 1. Gather the facts
 
-**No Reference ID?** If the user's message doesn't contain a Reference ID, ask for one and stop. Tell them it's at the bottom of the Akamai error page and looks like `Reference #18.xxxxxxxx.xxxxxxxxxx.xxxxxxxx`. Never use an ID from this file, the script, or an earlier conversation the user didn't point to.
+**No Reference ID?** Accept any of: a Reference ID (`Reference #18.xxxxxxxx.xxxxxxxxxx.xxxxxxxx`), the error page's `https://errors.edgesuite.net/18.…` link, or a Global Request Number. If the user's message contains none of them, ask for one and stop. Tell them it's at the bottom of the Akamai error page. Never use an ID from this file, the script, or an earlier conversation the user didn't point to.
 
 **Which network?** The skill assumes the request ran on Akamai's **production** network. Only if the user's message contains the word `staging`, for example `/error-investigation staging Reference #18.…`, treat it as a **staging** request. Never decide the network any other way. If you got it wrong, the script's network check will say so.
 
@@ -32,21 +32,21 @@ How you call Akamai depends on how the Akamai MCP Server is exposed in this sess
 
 The script has a marked block at the top with three lines: `REFERENCE_ID`, `REQUEST_ID` and `STATED_NETWORK`. **Change only those three lines.** Don't remove comments, shorten functions, or edit anything else.
 
-1. **Run 1:** set `REFERENCE_ID` to the Reference ID exactly as the user gave it, `Reference #` included, without the word `staging`. Leave `REQUEST_ID = None`. Set `STATED_NETWORK = "staging"` only if the user wrote `staging`; otherwise leave it `"production"`.
+1. **Run 1:** set `REFERENCE_ID` to the ID exactly as the user gave it (`Reference #` or the `errors.edgesuite.net/` link included; the script strips them), without the word `staging`. Leave `REQUEST_ID = None`. Set `STATED_NETWORK = "staging"` only if the user wrote `staging`; otherwise leave it `"production"`.
    - The script normalizes the ID, checks its age, starts the translation and polls for about 20 s.
    - It returns `status` and `request_id`.
 2. **Run 2:** keep the same `REFERENCE_ID` and `STATED_NETWORK`, and set `REQUEST_ID` to the `request_id` number from run 1.
-   - The script fetches the translation, runs the WAF lookups and returns the finished case record.
-   - If it returns `status` `IN_PROGRESS`, run run 2 again unchanged. Never go back to run 1 for the same ID.
+   - The script waits up to about 8 s for the translation, runs the WAF lookups and returns the finished case record.
+   - If it returns `status` `IN_PROGRESS`, run run 2 again unchanged, up to 5 run 2s in all. Never go back to run 1 for the same ID. After the fifth, stop: tell the user the translation is still running, give the `request_id`, and offer to check again later with run 2.
 
 The two runs exist because one run that does both exceeds `execute`'s time limit.
 
 **B. The server exposes tools directly** (`ediag_translate_err_str`, `ediag_check_translate_err_status`, …): use `scripts/case_record.py` as the spec, and follow it step by step.
-1. **Normalize the ID:** decode HTML entities, strip `Reference #`, and lowercase it.
+1. **Normalize the ID:** decode HTML entities, strip `Reference #` or the `errors.edgesuite.net/` link, and lowercase it (`normalize()`).
 2. **Check its age:** the third dot-field is the Unix time of the error. If it's older than 48 h, report it *expired* and stop.
 3. **Translate:** call `ediag_translate_err_str` with `error_code` and `trace_forward_logs: true`.
-4. **Poll:** while the status is `IN_PROGRESS`, wait `retryAfter` seconds, then call `ediag_check_translate_err_status` with `request_id`. If the finished `result` holds `noLogsErrorType`, stop: the outcome is `NO_LOGS` (see `build()`), not a record.
-5. **Look up the WAF details** if `wafDetails` is present and the `aap_manage_*` tools exist. Use the same three `"operation": "get"` calls as `waf_block()`. If those tools are missing, keep the IDs parsed from `wafDetails`/`wafDetailsUrl` and leave the names `null`.
+4. **Poll:** while the status is `IN_PROGRESS`, wait `retryAfter` seconds, then call `ediag_check_translate_err_status` with `request_id`. Stop after 5 checks without a result and handle it as `IN_PROGRESS` below. If the finished `result` holds `noLogsErrorType`, stop: the outcome is `NO_LOGS` (see `build()`), not a record.
+5. **Look up the WAF details** if `wafDetails` is present and the `aap_manage_*` tools exist. Use the same three `"operation": "get"` calls as `waf_block()`. If those tools are missing or the configuration lookup is refused, keep the IDs parsed from `wafDetails`/`wafDetailsUrl`, leave the names `null`, and set `lookup_error` and `network_check` as `waf_block()` does.
 6. **Build the record** with exactly the field mapping in `case_record()`, `edge_logs()`, `decode_status()` and `network_check()`.
 
 **Guardrail:** call the `aap_manage_*` tools only with `"operation": "get"`, because they can also create and update.
@@ -58,9 +58,9 @@ Handle each outcome:
 | Case record | Go to step 2. |
 | `EXPIRED`, or `REJECTED` with `expired.field.value` | Reference IDs translate for 48 h only. Report the age and ask for a fresh ID: reproduce the error and copy the new Reference ID. |
 | `NO_REFERENCE_ID` | `REFERENCE_ID` was left as the placeholder. Ask the user for a Reference ID. |
-| `IN_PROGRESS` after polling | Poll `ediag_check_translate_err_status` with the `request_id` again (with `execute`: rerun run 2), then build the record. Don't restart the translation. |
+| `IN_PROGRESS` after polling | Poll `ediag_check_translate_err_status` with the `request_id` again (with `execute`: rerun run 2), then build the record. Don't restart the translation. After 5 run 2s, stop and report it as still running, with the `request_id`. |
 | `NO_LOGS` | The translation finished, but Edge Diagnostics found no log lines. Report `error.type` and `error.title` verbatim, and don't build or show a case record. For `not.found.logs.rotated`, the logs aren't readable yet: ask the user to rerun the skill with the same ID later, which starts a new translation (run 1), while it's within 48 h. For any other `type`, ask for a fresh ID instead. |
-| `FAILURE`/`REJECTED` with 403 | Give both possible causes: the request was served by a different Account than the connected one, or the API client lacks Edge Diagnostics access. Ask the user which applies. |
+| `FAILURE`/`REJECTED` | Report `error` verbatim. With a 403, give both possible causes: the request was served by a different Account than the connected one, or the API client lacks Edge Diagnostics access. Ask the user which applies. |
 | Other error | Report its `title`/`detail` verbatim. |
 
 Done when every ID has a case record or a reported outcome.
@@ -75,7 +75,8 @@ Build the analysis only from the case record. Work through these lenses and keep
   - **An error on the forward hop isn't automatically origin's fault.** A TLS or certificate failure between edge and origin, such as an untrusted certificate, a certificate that isn't pinned, or a Common Name mismatch, is judged against the property's own `origin` settings: `verificationMode`, `customValidCnValues`, `originCertsToHonor`, the pinned `customCertificates`/`customCertificateAuthorities` and `originSni`. The error can come from either side: origin serves a wrong or expired certificate, or the property doesn't list a certificate or CN that origin legitimately serves. The case record doesn't include those settings, so say which side is unknown and why.
 - **What fired.**
   - Read `failure_code` and `failure_reason`, and `object_status_decoded` for detail.
-  - For a WAF block, read `rule_conditions` literally and state what the rule matches. Is it narrow (a specific header, IP or pattern) or a blanket match, such as `/*` on a list of hosts?
+  - For a WAF block, read `rule_conditions` literally and state what the rule matches. Is it narrow (a specific header, IP or pattern) or a blanket match, such as `/*` on a list of hosts? `rule_conditions` is the rule as defined at `checked_at_epoch`, not at `request_time`; if the gap is long, say the rule may have been edited in between.
+  - If `waf.lookup_error` is set, the App & API Protector lookup failed (most often: the API client lacks that read access). Say the Security Configuration, policy and rule names, and the network check, are unavailable for that reason; the IDs are still in the record.
   - If the rule is a blanket block on hostnames that serve real traffic, legitimate traffic must avoid it some other way: another policy, an exception, or an allow list. Say this, and label it an inference.
 - **Who the client was.** Use `user_agent`, `method`, `client_location` and whether `referer`/`cookie` appear in the edge logs. Does this client fit what the hostname and path are for? For example, a desktop browser calling a console API with no cookie looks like a manual test, not a real user. If `request_time` is only minutes before `checked_at_epoch`, it may be the user's own reproduction.
 - **Network and change context.** `stated_network` is the network the analysis assumes: `production` by default, `staging` when the user said so.

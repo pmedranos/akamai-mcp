@@ -23,9 +23,47 @@ NETWORK = "staging" if str(STATED_NETWORK).strip().lower() == "staging" else "pr
 
 
 def normalize(raw):
+    """'Reference #18.x.y.z', an HTML-encoded copy of it, or the error page's errors.edgesuite.net link -> '18.x.y.z'."""
     s = html.unescape(raw).strip()
+    s = re.sub(r"(?i)^(https?://)?errors\.edgesuite\.net/", "", s).rstrip("/")
     s = re.sub(r"(?i)^reference\s*", "", s).lstrip("#").strip()
     return s.lower()
+
+
+class Rejected(Exception):
+    """An Edge Diagnostics call the API refused: reported as status REJECTED with the API's error."""
+
+
+def check_status(request_id):
+    r = call_tool("ediag_check_translate_err_status", {"request_id": request_id})
+    if not r.get("success"):
+        raise Rejected(r.get("error") or r.get("message"))
+    return r.get("data") or {}
+
+
+def poll(d, request_id, budget_s):
+    """Wait for the translation while it is IN_PROGRESS, never past budget_s: a run must end inside execute's
+    time limit, so a long retryAfter is cut short rather than slept in full."""
+    t0 = time.time()
+    while d.get("executionStatus") == "IN_PROGRESS":
+        left = budget_s - (time.time() - t0)
+        if left <= 0:
+            break
+        time.sleep(min(max(d.get("retryAfter") or 3, 3), left))
+        d = check_status(request_id)
+    return d
+
+
+def aap_get(tool, params):
+    """Read-only App & API Protector lookup: (data, None), or (None, error) when the call is refused or the tool
+    isn't there. That access is optional, so a failure is recorded, never a crash."""
+    try:
+        r = call_tool(tool, dict(params, operation="get"))
+    except Exception as ex:  # e.g. the tool doesn't exist on this server
+        return None, str(ex)[:300]
+    if not r.get("success"):
+        return None, r.get("error") or r.get("message")
+    return r.get("data") or {}, None
 
 
 def age_seconds(rid):
@@ -107,27 +145,33 @@ def waf_block(res):
          "network_check": None,
          "policy_id": policy_id or None, "policy_name": None,
          "rule_id": int(rule_id) if rule_id.isdigit() else (rule_id or None),
-         "rule_name": None, "rule_conditions": None}
+         "rule_name": None, "rule_conditions": None, "lookup_error": None}
     if not cm:
         return w
     cid, ver = w["security_config_id"], w["security_config_version"]
-    # Read-only: every aap_manage_* call here uses operation "get".
-    c = call_tool("aap_manage_configurations", {"operation": "get", "config_id": cid})
-    cd = c.get("data") or {}
+    # Read-only: every aap_manage_* call goes through aap_get, which forces operation "get".
+    cd, err = aap_get("aap_manage_configurations", {"config_id": cid})
+    if err is not None:
+        # Without the configuration, the versions on each network are unknown: say so, don't guess.
+        w["lookup_error"] = {"tool": "aap_manage_configurations", "error": err}
+        w["network_check"] = {"stated_network": NETWORK, "staging_vs_production": None, "consistent": None,
+                              "basis": "the Security Configuration lookup failed, so the versions active on "
+                                       "each network are unknown"}
+        return w
     w["security_config_name"] = cd.get("name")
     w["security_config_production_version"] = cd.get("productionVersion")
     w["security_config_staging_version"] = cd.get("stagingVersion")
     w["network_check"] = network_check(NETWORK, ver, w["security_config_production_version"],
                                        w["security_config_staging_version"])
     if policy_id:
-        p = call_tool("aap_manage_security_policies", {"operation": "get", "config_id": cid,
-                      "version_number": ver, "policy_id": policy_id})
-        w["policy_name"] = (p.get("data") or {}).get("policyName")
+        pd, err = aap_get("aap_manage_security_policies", {"config_id": cid, "version_number": ver,
+                                                           "policy_id": policy_id})
+        if err is not None:
+            w["lookup_error"] = {"tool": "aap_manage_security_policies", "error": err}
+        w["policy_name"] = (pd or {}).get("policyName")
     if isinstance(w["rule_id"], int):
-        r = call_tool("aap_manage_custom_rules", {"operation": "get", "config_id": cid,
-                      "rule_id": w["rule_id"]})
-        if r.get("success"):  # not a custom rule (e.g. managed attack rule) -> name stays null
-            d = r["data"]
+        d, err = aap_get("aap_manage_custom_rules", {"config_id": cid, "rule_id": w["rule_id"]})
+        if err is None:  # not a custom rule (e.g. managed attack rule) -> name stays null
             w["rule_name"] = d.get("name")
             w["rule_conditions"] = [{"type": x.get("type"), "positive_match": x.get("positiveMatch"),
                                      "values": x.get("value")} for x in d.get("conditions") or []]
@@ -166,7 +210,8 @@ def case_record(rid, res):
     return rec
 
 
-POLL_BUDGET_S = 20  # keep run 1 well inside the execute time limit
+POLL_BUDGET_S = 20      # run 1: keep well inside the execute time limit
+RUN2_POLL_BUDGET_S = 8  # run 2 also makes the WAF lookups, so it waits less
 
 
 def start_and_poll(raw):
@@ -178,11 +223,10 @@ def start_and_poll(raw):
     s = call_tool("ediag_translate_err_str", {"error_code": rid, "trace_forward_logs": True})
     if not s.get("success"):
         return {"reference": rid, "status": "REJECTED", "error": s.get("error")}
-    d, t0 = s["data"], time.time()
-    while d.get("executionStatus") == "IN_PROGRESS" and time.time() - t0 < POLL_BUDGET_S:
-        time.sleep(max(d.get("retryAfter", 3), 3))
-        d = call_tool("ediag_check_translate_err_status", {"request_id": d["requestId"]})["data"]
-    out = {"reference": rid, "status": d.get("executionStatus"), "request_id": d.get("requestId")}
+    d = s.get("data") or {}
+    request_id = d.get("requestId")
+    d = poll(d, request_id, POLL_BUDGET_S)
+    out = {"reference": rid, "status": d.get("executionStatus"), "request_id": request_id}
     if out["status"] not in ("SUCCESS", "IN_PROGRESS"):
         out["error"] = d.get("errorResponse")
     return out
@@ -190,7 +234,7 @@ def start_and_poll(raw):
 
 def build(rid, request_id):
     """Run 2: fetch the finished translation and build the case record."""
-    d = call_tool("ediag_check_translate_err_status", {"request_id": request_id})["data"]
+    d = poll(check_status(request_id), request_id, RUN2_POLL_BUDGET_S)
     if d.get("executionStatus") != "SUCCESS":
         return {"reference": rid, "status": d.get("executionStatus"), "request_id": request_id,
                 "error": d.get("errorResponse")}
@@ -207,7 +251,12 @@ def build(rid, request_id):
 
 if REFERENCE_ID.startswith("<"):
     result = {"status": "NO_REFERENCE_ID", "error": "REFERENCE_ID was not set. Ask the user for one."}
-elif REQUEST_ID is None:
-    result = start_and_poll(REFERENCE_ID)
 else:
-    result = build(normalize(REFERENCE_ID), int(REQUEST_ID))
+    try:
+        if REQUEST_ID is None:
+            result = start_and_poll(REFERENCE_ID)
+        else:
+            result = build(normalize(REFERENCE_ID), int(REQUEST_ID))
+    except Rejected as ex:
+        result = {"reference": normalize(REFERENCE_ID), "status": "REJECTED", "request_id": REQUEST_ID,
+                  "error": ex.args[0]}
