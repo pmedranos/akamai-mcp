@@ -13,25 +13,22 @@
 # ==================== EDIT ONLY THESE FIVE LINES ====================
 HOSTNAME = "<paste the Hostname exactly as the user gave it>"
 WINDOW_END = None     # None = now. Otherwise an ISO time ("2026-11-04T02:00:00Z") or Unix epoch seconds.
-WINDOW_DAYS = 1       # How far back from WINDOW_END to look (max 92). Hours as a fraction: 6 h = 0.25.
+WINDOW_DAYS = 7       # How far back from WINDOW_END to look (max 85). Hours as a fraction: 6 h = 6/24.
 ERROR_CLASS = "5xx"   # Response class to track: "5xx" or "4xx".
 REFERENCE_END = None  # None on the first run. Follow-up runs: copy reference.end from the first run's record.
 # ============== POLICY: CHANGE ONLY WHEN THE USER ASKS ===============
 ELEVATED_FACTOR = 2.0     # elevated: rate >= ELEVATED_FACTOR x the baseline for that UTC hour of day ...
-MIN_ERRORS = 1000         # ... and errors >= a floor: the larger of MIN_ERRORS and
-ERROR_FLOOR_SHARE = 0.002 # ... ERROR_FLOOR_SHARE x the normal requests per bucket for that UTC hour of day,
-FLOOR_CAP_SHARE = 0.1     # ... capped at FLOOR_CAP_SHARE x those normal requests, so an outage on a small
-                          #     Hostname still counts,
-ABSOLUTE_MIN_ERRORS = 50  # ... and never below ABSOLUTE_MIN_ERRORS, so a handful of errors on a tiny one doesn't
+CHANCE = 0.0001           # ... and that many errors, at the baseline rate, happen by chance less often than this
 IMPACT_DELTA_PCT = 1.0    # impact threshold: elevated and rate >= baseline + IMPACT_DELTA_PCT percentage points
 # ============== DO NOT CHANGE ANYTHING BELOW THIS LINE ===============
 
-import json, time
+import json, math, time
 from datetime import datetime, timezone
 
 REPORT = {"productFamily": "delivery", "reportingArea": "traffic", "report": "current"}
 RETENTION_DAYS = 92
 REFERENCE_DAYS = 7           # reference period, queried in 5-minute buckets and aggregated to the window's buckets
+MAX_WINDOW_DAYS = RETENTION_DAYS - REFERENCE_DAYS  # older window starts leave no room for the reference
 REF_STEP = 300
 MIN_REFERENCE_HOURS = 24     # less reference data than this: no reliable baseline, the result is inconclusive
 MIN_BAND_DAYS = 3            # an hour-of-day band seen on fewer days uses the all-hours baseline instead
@@ -137,7 +134,11 @@ def weighted_median(pairs):
 
 
 def pct(x):
-    return None if x is None else round(100.0 * x, 4)
+    """A rate as a percentage: 4 decimals, or 3 significant digits for rates too small for that (0.0000312)."""
+    if x is None:
+        return None
+    v = 100.0 * x
+    return round(v, max(4, 2 - math.floor(math.log10(abs(v))))) if v else 0.0
 
 
 def rate(x):
@@ -159,10 +160,15 @@ def buckets(rows, tdim):
 # ---------- baseline profile ----------
 
 def band(samples):
-    """Baseline for one band of reference buckets: (bucket start, hits, errors) tuples at the window's bucket size."""
+    """Baseline for one band of reference buckets: (bucket start, hits, errors) tuples at the window's bucket size.
+    It is the request-weighted median rate. When that median is zero (most of the band's traffic had no errors),
+    "2x of zero" would flag a single error, so the baseline falls back to the band's average rate, or, if the band
+    had no errors at all, to 3 / its requests: the highest rate still consistent with seeing none (rule of three)."""
     if not samples:
-        return {"baseline": None, "normal_hits": None, "samples": 0, "days": 0, "rates": []}
-    return {"baseline": weighted_median([(e / h, h) for _, h, e in samples]),
+        return {"baseline": None, "normal_hits": None, "samples": 0, "days": 0, "rates": [], "zero_bound": False}
+    med = weighted_median([(e / h, h) for _, h, e in samples])
+    hits, errs = sum(h for _, h, _ in samples), sum(e for _, _, e in samples)
+    return {"baseline": med or (errs or 3.0) / hits, "zero_bound": not med,
             "normal_hits": quantile([h for _, h, _ in samples], 0.5),
             "samples": len(samples), "days": len({t // 86400 for t, _, _ in samples}),
             "rates": sorted(e / h for _, h, e in samples)}
@@ -184,23 +190,46 @@ def band_at(prof, t):
     return prof["hours"][utc_hour(t)] if prof["hours"] else prof["pooled"]
 
 
-def floor_errors(b, frac=1.0):
-    """Errors a bucket needs before it can count as elevated. `frac` is the share of the bucket the data covers
-    (below 1 only for a partial last bucket), which scales everything counted per bucket."""
-    normal = (b["normal_hits"] or 0) * frac
-    f = max(MIN_ERRORS * frac, ERROR_FLOOR_SHARE * normal)
-    if normal:
-        f = min(f, FLOOR_CAP_SHARE * normal)
-    return max(ABSOLUTE_MIN_ERRORS, int(f))
+def _z(p):
+    """Standard normal quantile for an upper tail of p (bisection on erfc)."""
+    lo, hi = 0.0, 10.0
+    for _ in range(60):
+        mid = (lo + hi) / 2
+        lo, hi = (mid, hi) if 0.5 * math.erfc(mid / math.sqrt(2)) > p else (lo, mid)
+    return hi
 
 
-def classify(x, b, frac=1.0):
+Z = _z(CHANCE)
+
+
+def chance_errors(mu):
+    """Smallest error count that, with `mu` errors expected, happens by chance with probability <= CHANCE.
+    Exact Poisson tail below 50 expected errors; above that, the normal approximation with a skew correction,
+    which matches the exact count from 50 up. Noise grows with the square root of the expected count, so on
+    small volumes this asks for a large multiple of the baseline, and on large volumes it settles near it."""
+    if mu >= 50:
+        return math.ceil(mu + Z * math.sqrt(mu) + (Z * Z + 2) / 6)
+    k, pmf = 0, math.exp(-mu)
+    cdf = pmf
+    while 1 - cdf > CHANCE:
+        k += 1
+        pmf *= mu / k
+        cdf += pmf
+    return k + 1
+
+
+def errors_needed(x, b):
+    """Errors bucket `x` needs to count as elevated: ELEVATED_FACTOR x the baseline, and not chance."""
+    mu = (b["baseline"] or 0.0) * x["hits"]
+    return max(math.ceil(ELEVATED_FACTOR * mu), chance_errors(mu))
+
+
+def classify(x, b):
     if x is None:
         return "no_rows"
-    base = b["baseline"] or 0.0
-    if x["errors"] < floor_errors(b, frac) or rate(x) < ELEVATED_FACTOR * base:
+    if not x["hits"] or x["errors"] < errors_needed(x, b):
         return "normal"
-    return "impact" if rate(x) >= base + IMPACT_DELTA_PCT / 100.0 else "elevated"
+    return "impact" if rate(x) >= (b["baseline"] or 0.0) + IMPACT_DELTA_PCT / 100.0 else "elevated"
 
 
 def reference(h, ref_end, given, step, now):
@@ -227,10 +256,12 @@ def reference(h, ref_end, given, step, now):
     out.update(hours_with_traffic=round(covered / 3600, 1), hits=hits, errors=errs,
                pooled_rate_pct=pct(errs / hits) if hits else None, usable=covered >= MIN_REFERENCE_HOURS * 3600)
     prof = profile(samples, step)
-    # Buckets in the reference that would themselves count as elevated: an incident there raises its baseline.
+    # Buckets in the reference that would themselves count as elevated. Many of them mean the Hostname's errors
+    # come in recurring bursts (the window's elevated_bucket_share can be compared with this share).
     out["elevated_buckets_in_reference"] = sum(
         1 for t, hh, e in samples
         if classify({"hits": hh, "errors": e}, band_at(prof, t)) in ("elevated", "impact"))
+    out["elevated_bucket_share"] = round(out["elevated_buckets_in_reference"] / len(samples), 3) if samples else None
     return out, prof
 
 
@@ -245,7 +276,8 @@ def baseline_summary(prof, source, reliable, step):
             "all_hours_rate_pct": pct(prof["pooled"]["baseline"]),
             "hours_using_all_hours_baseline": sorted(hh for hh, b in (prof["hours"] or {}).items()
                                                      if b.get("pooled_fallback")),
-            "is_zero": bool(vals) and max(vals) == 0}
+            "hours_with_zero_error_median": sorted(hh for hh, b in (prof["hours"] or {}).items() if b["zero_bound"])
+                                            if prof["hours"] else ([] if not prof["pooled"]["zero_bound"] else ["all"])}
 
 
 # ---------- episodes ----------
@@ -323,7 +355,9 @@ def episode(grid, pts, state, prof, run, step, now, window_end, frac):
         "error_rate_pct": pct(errs / hits) if hits else None,
         "peak_rate_pct": pct(rate(pts[peak_t])), "peak_at": iso(peak_t),
         "baseline_at_peak_pct": pct(peak_band["baseline"]),
-        "min_errors_at_peak": floor_errors(peak_band, frac.get(peak_t, 1.0)),
+        "peak_vs_baseline": round(rate(pts[peak_t]) / peak_band["baseline"], 1) if peak_band["baseline"] else None,
+        "peak_errors": pts[peak_t]["errors"],
+        "errors_needed_at_peak": errors_needed(pts[peak_t], peak_band),
         "peak_reference_percentile": round(100.0 * sum(1 for r in peak_band["rates"] if r < rate(pts[peak_t]))
                                            / len(peak_band["rates"]), 1) if peak_band["rates"] else None,
         "excess_errors": int(sum(pts[t]["errors"] - (band_at(prof, t)["baseline"] or 0) * pts[t]["hits"] for t in ts_)),
@@ -384,20 +418,31 @@ def spike_record(host, req_end, days, ref_end_input):
                 "error": "Traffic is reported per requested Hostname. Ask for a concrete Hostname."}
     started = time.time()
     now = int(started)
-    days = min(float(days), RETENTION_DAYS)
+    req_days = float(days)
+    days = min(req_days, RETENTION_DAYS)
     tdim, step = granularity(days)
-    req_start = req_end - int(days * 86400)
-    fresh = min(req_end, now - FRESH_EXCLUDE_S) // REF_STEP * REF_STEP  # analyzed end
+    req_start = req_end - int(req_days * 86400)
+    latest = (now - FRESH_EXCLUDE_S) // REF_STEP * REF_STEP  # newest data that is analyzed
+    fresh = min(req_end, latest) // REF_STEP * REF_STEP  # analyzed end
     end = fresh // step * step  # end of the last whole bucket; hourly and daily windows add a partial one after it
     oldest = (now - RETENTION_DAYS * 86400) // step * step + step
+    if ref_end_input is None:
+        # The reference is the REFERENCE_DAYS before the window and must itself be within retention.
+        ref_oldest = (now - RETENTION_DAYS * 86400) // 86400 * 86400 + 86400
+        oldest = max(oldest, -(-(ref_oldest + REFERENCE_DAYS * 86400) // step) * step)
     start = max(req_start // step * step, oldest)
-    requested = {"start": iso(req_start), "end": iso(req_end), "days": days}
+    requested = {"start": iso(req_start), "end": iso(req_end), "days": req_days}
+    limits = {"latest_analyzable_end": iso(latest), "earliest_analyzable_start": iso(oldest),
+              "max_window_days": MAX_WINDOW_DAYS}
     if end - start < step:
         if req_end < oldest + step:
-            return {"status": "OUT_OF_RETENTION", "hostname": h, "requested_window": requested,
-                    "error": f"The traffic report keeps {RETENTION_DAYS} days of data."}
-        return {"status": "TOO_RECENT", "hostname": h, "requested_window": requested,
-                "error": f"Buckets ending in the last {FRESH_EXCLUDE_S // 60} minutes are not analyzed. Widen the window."}
+            return {"status": "OUT_OF_RETENTION", "hostname": h, "requested_window": requested, **limits,
+                    "error": f"The traffic report keeps {RETENTION_DAYS} days of data, and the comparison needs the "
+                             f"{REFERENCE_DAYS} days before the window, so a window can't start before "
+                             f"{iso(oldest)}."}
+        return {"status": "TOO_RECENT", "hostname": h, "requested_window": requested, **limits,
+                "error": f"Data from the last {FRESH_EXCLUDE_S // 60} minutes is still arriving and is not analyzed. "
+                         f"The newest analyzable data ends at {iso(latest)}."}
 
     ref_end = to_epoch(ref_end_input) if ref_end_input is not None else start
     ref, ref_prof = reference(h, ref_end, ref_end_input is not None, step, now)
@@ -434,7 +479,7 @@ def spike_record(host, req_end, days, ref_end_input):
         prof = profile([(t, x["hits"], x["errors"]) for t, x in pts.items() if x["hits"]], 86400)
         source = "window_fallback"
 
-    state = {t: classify(pts.get(t), band_at(prof, t), frac.get(t, 1.0)) for t in grid}
+    state = {t: classify(pts.get(t), band_at(prof, t)) for t in grid}
     eps = [episode(grid, pts, state, prof, r, step, now, fresh, frac) for r in runs(grid, state)]
     ranked = sorted(eps, key=lambda e: (not e["crossed_impact_threshold"], -e["excess_errors"]))
     # Breakdowns go to the episodes that matter most: impact first, then by excess errors.
@@ -461,12 +506,11 @@ def spike_record(host, req_end, days, ref_end_input):
         conclusion = "no_increase_detected"
     missing = [t for t in grid if state[t] == "no_rows"]
     errs = sum(x["errors"] for x in pts.values())
-    floors, floor_pct = [], []
-    for t in grid:
-        b, f = band_at(prof, t), frac.get(t, 1.0)
-        floors.append(floor_errors(b, f))
-        if b["normal_hits"]:
-            floor_pct.append(100.0 * floors[-1] / (b["normal_hits"] * f))
+    # The smallest rise each bucket could show, as a multiple of its baseline: at least ELEVATED_FACTOR, larger
+    # where the bucket had too few requests for a smaller rise to stand out from chance.
+    multiples = [errors_needed(pts[t], band_at(prof, t)) / (band_at(prof, t)["baseline"] * pts[t]["hits"])
+                 for t in grid if t in pts and pts[t]["hits"] and band_at(prof, t)["baseline"]]
+    with_rows = len(grid) - len(missing)
     return {
         "status": "OK",
         "hostname": h,
@@ -479,26 +523,25 @@ def spike_record(host, req_end, days, ref_end_input):
                             "buckets_with_rows": len(grid) - len(missing), "buckets_without_rows": len(missing),
                             "partial_last_bucket": partial,
                             "recent_buckets_excluded": req_end > fresh,
+                            "start_clamped": req_start // step * step < start,
                             "provisional_after": iso(now - PROVISIONAL_S)},
         "no_rows_ranges": ranges(missing, step, fresh)[:MAX_RANGES],
         "granularity_may_hide_bursts": step > 300,
         "totals": {"hits": total, "errors": errs, "error_rate_pct": pct(errs / total)},
         "baseline": baseline_summary(prof, source, reliable, step),
         "reference": ref,
-        "policy": {"elevated_factor": ELEVATED_FACTOR, "min_errors": MIN_ERRORS,
-                   "error_floor_share": ERROR_FLOOR_SHARE, "floor_cap_share": FLOOR_CAP_SHARE,
-                   "absolute_min_errors": ABSOLUTE_MIN_ERRORS, "impact_delta_pct": IMPACT_DELTA_PCT,
+        "policy": {"elevated_factor": ELEVATED_FACTOR, "chance": CHANCE, "impact_delta_pct": IMPACT_DELTA_PCT,
                    "bucket_seconds": step, "hour_of_day": "UTC",
-                   "min_errors_per_bucket_range": [min(floors), max(floors)],
-                   # The floor as a share of normal requests: a failure smaller than this can't count as elevated.
-                   "floor_pct_of_normal_requests_range":
-                       [round(min(floor_pct), 3), round(max(floor_pct), 3)] if floor_pct else None},
+                   "smallest_detectable_multiple_range":
+                       [round(min(multiples), 1), round(max(multiples), 1)] if multiples else None},
+        "elevated_bucket_share": round(sum(e["buckets"] for e in eps) / with_rows, 3) if with_rows else None,
         "episode_count": len(eps),
         "impact_episode_count": impact_count,
         "episodes": listed,
         "episodes_not_listed": len(eps) - len(listed),
         "series": downsample(grid, pts, step),
         "queries_used": QUERIES[0],
+        "limits": limits,
         "checked_at": iso(now),
     }
 

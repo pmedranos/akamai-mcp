@@ -70,9 +70,8 @@ class FakeReport:
         return out
 
 
-# Detection-logic cases pin a 100-error floor so they test the logic, not the tuning.
-# DefaultPolicy cases run the shipped POLICY block unchanged.
-LOGIC_POLICY = {"MIN_ERRORS": 100}
+# Detection-logic cases and DefaultPolicy cases both run the shipped POLICY block unchanged.
+LOGIC_POLICY = {}
 
 
 def run(model, hostname="www.example.com", window_end=None, days=1, error_class="5xx", reference_end=None,
@@ -175,12 +174,15 @@ class ErrorSpikeCases(unittest.TestCase):
         r, _ = run(with_events(base, [("2026-12-02T03:00:00Z", "2026-12-02T03:05:00Z", blip)]),
                    window_end="2026-12-02T06:00:00Z")
         self.assertValid(r)
-        self.assertTrue(r["baseline"]["is_zero"])
+        self.assertEqual(len(r["baseline"]["hours_with_zero_error_median"]), 24)
         self.assertEqual(r["conclusion"], "elevated_below_impact_threshold")
-        below = lambda t, x: (x[0], 150, 0)  # under the floor (200): not elevated even against zero
-        r, _ = run(with_events(base, [("2026-12-02T03:00:00Z", "2026-12-02T03:05:00Z", below)]),
-                   window_end="2026-12-02T06:00:00Z")
-        self.assertEqual(r["conclusion"], "no_increase_detected")
+        # Against a week without a single error, the baseline is the rule-of-three bound (3 / the band's requests):
+        # one stray error can be chance, a handful can't.
+        for errors, conclusion in ((1, "no_increase_detected"), (5, "elevated_below_impact_threshold")):
+            ev = lambda t, x, n=errors: (x[0], n, 0)
+            r, _ = run(with_events(base, [("2026-12-02T03:00:00Z", "2026-12-02T03:05:00Z", ev)]),
+                       window_end="2026-12-02T06:00:00Z")
+            self.assertEqual(r["conclusion"], conclusion, errors)
 
     def test_sustained_incident_spanning_window(self):
         hot = lambda t, x: (x[0], 5_000, 2_500)  # 5% for the whole window and beyond
@@ -275,7 +277,7 @@ class ErrorSpikeCases(unittest.TestCase):
         self.assertLessEqual(r["queries_used"], 5)  # 2 reference + window + 2 breakdowns
         self.assertEqual(sum(1 for e in r["episodes"] if "affected_cpcodes" in e), 2)
 
-    # ---- detection rule: UTC hour-of-day baseline, doubling, traffic-scaled floor ----
+    # ---- detection rule: UTC hour-of-day baseline, doubling, not chance ----
 
     def test_daily_pattern_is_normal_and_night_anomaly_is_caught(self):
         def m(t):  # 0.5% errors by day (08-20 UTC), 0.01% at night, same traffic
@@ -288,13 +290,16 @@ class ErrorSpikeCases(unittest.TestCase):
         self.assertEqual(starts, ["2026-12-02T02:00:00Z"])  # no daytime false alarms; the night bump is caught
         self.assertEqual(r["conclusion"], "elevated_below_impact_threshold")
 
-    def test_bursty_noise_on_big_hostname_stays_below_floor(self):
+    def test_recurring_bursts_on_big_hostname_are_flagged_and_shown_as_recurring(self):
         def m(t):  # 5M requests, 0.05% errors, 2.5x bursts in 1 bucket of 37
             return (5_000_000, 6_250 if (t // 300) % 37 == 0 else 2_500, 0)
         r, _ = run(m, window_end="2026-12-02T06:00:00Z")
         self.assertValid(r)
-        self.assertEqual(r["conclusion"], "no_increase_detected")
-        self.assertEqual(r["policy"]["min_errors_per_bucket_range"], [10_000, 10_000])
+        self.assertEqual(r["conclusion"], "elevated_below_impact_threshold")  # the bursts are real errors
+        # ... and the record shows they're a pattern: the reference week had them at the same share
+        self.assertAlmostEqual(r["elevated_bucket_share"], 1 / 37, delta=0.01)
+        self.assertAlmostEqual(r["reference"]["elevated_bucket_share"], 1 / 37, delta=0.01)
+        self.assertEqual(r["policy"]["smallest_detectable_multiple_range"], [2.0, 2.0])
 
     def test_incident_in_reference_does_not_hide_a_new_one(self):
         inc = lambda t, x: (x[0], 5_000, 0)
@@ -417,50 +422,103 @@ class ErrorSpikeCases(unittest.TestCase):
         r, _ = run(steady(), window_end=None, days=0.005)
         self.assertEqual(r["status"], "TOO_RECENT")
 
+    def test_default_window_is_one_week(self):
+        self.assertRegex(SCRIPT.read_text(), r"(?m)^WINDOW_DAYS = 7 ")
+        r, _ = run(steady(), days=7)
+        self.assertValid(r)
+        self.assertEqual(r["analyzed_window"]["granularity"], "time1hour")
+        self.assertEqual(r["analyzed_window"]["start"], "2026-11-25T12:00:00Z")
+
+    def test_too_recent_says_where_the_data_ends(self):
+        for days in (5 / 1440, 15 / 1440):  # "past 5 minutes", "past 15 minutes"
+            r, _ = run(steady(), days=days)
+            self.assertEqual(r["status"], "TOO_RECENT")
+            self.assertEqual(r["latest_analyzable_end"], "2026-12-02T11:45:00Z")
+        r, _ = run(steady(), days=1 / 24)  # "past hour": 45 minutes, all of it provisional
+        self.assertValid(r)
+        self.assertEqual(r["analyzed_window"]["buckets_expected"], 9)
+        self.assertTrue(r["analyzed_window"]["recent_buckets_excluded"])
+
+    def test_long_window_is_clamped_so_the_reference_stays_in_retention(self):
+        for days in (92, 100):
+            r, _ = run(steady(), days=days)
+            self.assertValid(r)
+            self.assertNotEqual(r["conclusion"], "inconclusive")
+            self.assertTrue(r["analyzed_window"]["start_clamped"])
+            self.assertEqual(r["analyzed_window"]["start"], r["limits"]["earliest_analyzable_start"])
+            self.assertEqual(r["reference"]["hours_with_traffic"], 168.0)
+        r, _ = run(steady(), days=30)
+        self.assertFalse(r["analyzed_window"]["start_clamped"])
+
+    def test_window_too_old_for_a_reference(self):
+        r, _ = run(steady(), window_end="2026-09-07T00:00:00Z", days=1)  # 86 days ago: reference out of retention
+        self.assertEqual(r["status"], "OUT_OF_RETENTION")
+        self.assertEqual(r["earliest_analyzable_start"], "2026-09-09T00:00:00Z")
+
 
 class DefaultPolicy(unittest.TestCase):
-    """The shipped policy: rate >= 2x the UTC-hour baseline and errors >= max(1000, 0.2% of normal requests)."""
+    """The shipped policy: rate >= 2x the UTC-hour baseline, with more errors than chance gives 1 time in 10,000."""
 
     def small_noisy(self, t):  # 22k requests per 5 min at ~1% errors, swinging to 2.5% one bucket in 20
         return (22_000, 550 if (t // 300) % 20 == 0 else 220, 0)
 
-    def test_small_noisy_hostname_swings_are_not_flagged(self):
+    def test_small_noisy_hostname_swings_are_flagged_and_shown_as_recurring(self):
         r, _ = run(self.small_noisy, window_end="2026-12-02T06:00:00Z", policy={})
+        self.assertEqual(r["conclusion"], "impact_threshold_crossed")  # 1% -> 2.5% is 2.5x and +1.5 points
+        self.assertAlmostEqual(r["elevated_bucket_share"], r["reference"]["elevated_bucket_share"], delta=0.01)
+
+    def test_a_smaller_swing_is_not_flagged(self):
+        swing = lambda t: (22_000, 400 if (t // 300) % 20 == 0 else 220, 0)  # 1.8x: below doubling
+        r, _ = run(swing, window_end="2026-12-02T06:00:00Z", policy={})
         self.assertEqual(r["conclusion"], "no_increase_detected")
-        self.assertEqual(r["policy"]["min_errors_per_bucket_range"], [1000, 1000])
-        # the same data under a 100-error floor shows why the default is higher
-        r, _ = run(self.small_noisy, window_end="2026-12-02T06:00:00Z")
-        self.assertNotEqual(r["conclusion"], "no_increase_detected")
 
     def test_small_hostname_outage_is_flagged(self):
         outage = lambda t, x: (x[0], 2_200, 0)  # 10% for 15 minutes
         r, _ = run(with_events(self.small_noisy, [("2026-12-02T03:00:00Z", "2026-12-02T03:15:00Z", outage)]),
                    window_end="2026-12-02T06:00:00Z", policy={})
         self.assertEqual(r["conclusion"], "impact_threshold_crossed")
-        self.assertEqual(r["episodes"][0]["possible_rise_start"], "2026-12-02T03:00:00Z")
+        outage_ep = [e for e in r["episodes"] if e["possible_rise_start"] == "2026-12-02T03:00:00Z"]
+        self.assertEqual(len(outage_ep), 1)
+        self.assertEqual(outage_ep[0]["buckets"], 3)
+        self.assertEqual(outage_ep[0]["peak_vs_baseline"], 10.0)
 
-    def test_outage_on_a_small_hostname_is_not_hidden_by_the_floor(self):
-        # 300 requests per 5 minutes: 1,000 errors per bucket is impossible, so the floor is capped at 10% of
-        # normal requests (with a 50-error minimum) and a full outage counts.
+    def test_outage_on_a_small_hostname_is_flagged(self):
+        # 300 requests per 5 minutes: no fixed error count stands in the way of a full outage.
         small = steady(hits=300, rate=0.001)
         r, _ = run(with_events(small, [("2026-12-02T03:00:00Z", "2026-12-02T05:00:00Z", lambda t, x: (x[0], x[0], 0))]),
                    window_end="2026-12-02T06:00:00Z", policy={})
         self.assertEqual(r["status"], "OK", r)
         self.assertEqual(r["conclusion"], "impact_threshold_crossed")
-        self.assertEqual(r["policy"]["min_errors_per_bucket_range"], [50, 50])
-        self.assertEqual(r["policy"]["floor_pct_of_normal_requests_range"], [16.667, 16.667])
 
-    def test_a_few_errors_on_a_tiny_hostname_stay_below_the_floor(self):
-        tiny = lambda t: (30, 3 if (t // 300) % 7 == 0 else 0, 0)  # 30 requests, a 10% blip now and then
-        r, _ = run(with_events(tiny, [("2026-12-02T03:00:00Z", "2026-12-02T03:05:00Z", lambda t, x: (30, 20, 0))]),
-                   window_end="2026-12-02T06:00:00Z", policy={})
+    def test_routine_blips_on_a_tiny_hostname_are_not_flagged(self):
+        # 30 requests per 5 min, a 3-error blip in 1 bucket of 7: the median rate is 0, so the baseline is the
+        # average rate (about 1.4%), and the routine blips stay within chance. A real failure still shows.
+        tiny = lambda t: (30, 3 if (t // 300) % 7 == 0 else 0, 0)
+        r, _ = run(tiny, window_end="2026-12-02T06:00:00Z", policy={})
         self.assertEqual(r["status"], "OK", r)
         self.assertEqual(r["conclusion"], "no_increase_detected")
+        r, _ = run(with_events(tiny, [("2026-12-02T03:00:00Z", "2026-12-02T03:05:00Z", lambda t, x: (30, 20, 0))]),
+                   window_end="2026-12-02T06:00:00Z", policy={})
+        self.assertEqual(r["conclusion"], "impact_threshold_crossed")
 
-    def test_big_hostname_floor_scales_with_traffic(self):
-        r, _ = run(lambda t: (30_000_000, 1_500, 0), window_end="2026-12-02T06:00:00Z", policy={})
-        self.assertEqual(r["policy"]["min_errors_per_bucket_range"], [60_000, 60_000])
+    def test_big_hostname_doubling_of_a_tiny_rate_is_flagged(self):
+        # 30M requests at 0.005%: a rise to 0.015% for 10 minutes is 3x. No fixed floor hides it.
+        big = lambda t: (30_000_000, 1_500, 0)
+        r, _ = run(big, window_end="2026-12-02T06:00:00Z", policy={})
         self.assertEqual(r["conclusion"], "no_increase_detected")
+        self.assertEqual(r["policy"]["smallest_detectable_multiple_range"], [2.0, 2.0])
+        r, _ = run(with_events(big, [("2026-12-02T03:00:00Z", "2026-12-02T03:10:00Z", lambda t, x: (x[0], 4_500, 0))]),
+                   window_end="2026-12-02T06:00:00Z", policy={})
+        self.assertEqual(r["conclusion"], "elevated_below_impact_threshold")
+        self.assertEqual(r["episodes"][0]["peak_vs_baseline"], 3.0)
+
+    def test_small_volume_needs_a_bigger_multiple(self):
+        # 1M requests over 6 hours (about 14k per 5 min) at 0.001%: one or two errors in a bucket prove nothing,
+        # and the record says how big a rise each bucket could show.
+        r, _ = run(lambda t: (14_000, 1 if (t // 300) % 7 == 0 else 0, 0), window_end="2026-12-02T06:00:00Z",
+                   policy={})
+        self.assertEqual(r["conclusion"], "no_increase_detected")
+        self.assertGreater(r["policy"]["smallest_detectable_multiple_range"][0], 10)
 
 
 if __name__ == "__main__":

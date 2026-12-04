@@ -74,7 +74,8 @@ The Akamai MCP Server is in private beta, so ask your Akamai contact for its URL
 /error-spike www.example.com
 ```
 
-- **Window.** By default, the skill checks the last 24 hours. Add "last N hours" or "last N days" to look further back. The bucket size follows from the window length: up to 2 days → 5 minutes, up to 14 → hourly, longer → daily.
+- **Window.** By default, the skill checks the past week. Add "past 2 days", "past hour", "between A and B" or "around <time>" to change it. The bucket size follows from the window length: up to 2 days → 5 minutes, up to 14 → hourly, longer → daily.
+- **What's possible.** The last 15 minutes can't be analyzed because that data is still arriving, so "past 5 minutes" isn't possible. The skill says so and checks the past hour instead, which ends 15 minutes ago. A window can reach back at most 85 days: the report keeps 92, and the comparison needs the 7 days before the window. Whenever the analyzed window differs from the requested one, the skill says what changed and why.
 - **5xx or 4xx.** By default, the skill tracks 5xx errors. Add the word `4xx` to track 4xx instead.
 - **In Codex**, mention `$error-spike` and name the Hostname.
 
@@ -84,7 +85,7 @@ A reference baseline is built from the 7 days before the window, in 5-minute buc
 
 For each UTC hour of day (with the hours either side), the script estimates a baseline error rate from the 7 days before the window, at 5-minute resolution: the request-weighted median rate. An hour seen on fewer than 3 days uses the all-hours baseline instead. Daily windows use one all-hours baseline. It compares the analyzed window's buckets to the baseline for the same hour:
 
-- **Elevated:** the error rate is at least 2× the baseline **and** the bucket has at least 1,000 errors or 0.2% of that hour's normal requests per bucket, whichever is larger. On a small Hostname that floor is capped at 10% of the normal requests, so an outage still counts, and it never drops below 50 errors, so a few stray errors on a tiny Hostname don't. The record gives the floor as a share of normal requests, and the analysis says so when it is high.
+- **Elevated:** the error rate is at least 2× the baseline **and** the rise isn't chance: at the baseline rate, that many errors would happen less than 1 time in 10,000. There is no fixed error count. On large volumes the chance test settles at the 2× rule; on small volumes, where a couple of errors can double the rate by luck, it asks for a bigger multiple. The record gives the smallest rise each run could detect. Where an hour's median rate is zero, the baseline is that hour's average rate, or 3 / its requests if the reference had no errors at all.
 - **Impact:** elevated, and the error rate is at least 1 percentage point above the baseline.
 
 The analysis gives four conclusions:
@@ -105,10 +106,7 @@ The skill budgets at most 3 investigation runs (one main, up to 2 follow-ups), e
 If the user asks for different elevation or impact thresholds, the agent edits the `POLICY` block in `scripts/spike_record.py`:
 
 - `ELEVATED_FACTOR`: the multiplier against the baseline (default 2.0).
-- `MIN_ERRORS`: the floor for small-traffic Hostnames (default 1,000 errors).
-- `ERROR_FLOOR_SHARE`: the share of the hour's normal requests (default 0.002, or 0.2%).
-- `FLOOR_CAP_SHARE`: the floor never exceeds this share of the hour's normal requests (default 0.1, or 10%).
-- `ABSOLUTE_MIN_ERRORS`: the floor never goes below this count (default 50).
+- `CHANCE`: how unlikely the errors must be at the baseline rate (default 0.0001, or 1 in 10,000). Smaller asks for stronger evidence.
 - `IMPACT_DELTA_PCT`: the percentage-point buffer above the baseline (default 1.0).
 
 Say in the analysis what changed. The script's other values are internal tuning and should not be changed without understanding the data quality tradeoffs.
