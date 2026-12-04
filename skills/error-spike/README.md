@@ -9,6 +9,7 @@ The skill only reports. Every call is a read; it changes nothing on the Account.
 - **The Akamai MCP Server** connected to Claude Code or Codex, on the Account that serves the Hostname.
 - **Reporting** access (the `delivery/traffic/current` report) for the connection's API client.
 - Nothing to install locally. `scripts/spike_record.py` runs inside the Akamai MCP Server's own `execute` sandbox. If the server exposes tools directly, the agent follows the script as a spec.
+- **Sonnet or Opus.** Haiku is not recommended. In tests it ran the script and pasted the report sections correctly, but the Analysis it writes itself contradicted the record: it called bursts more frequent when they were less frequent, and generalized from 10 listed episodes and 2 code breakdowns to the whole window. The report sections, which the script generates, are identical across models.
 
 ## What the data can and can't say
 
@@ -126,5 +127,5 @@ Tests use a fake `call_tool` that serves synthetic traffic models. Each test cas
 | File | Purpose |
 |---|---|
 | `SKILL.md` | The instructions the agent follows: gather the facts, analyze them, decide on follow-ups, format the output. |
-| `scripts/spike_record.py` | Builds the spike record inside the Akamai MCP Server's `execute` sandbox. Only its five marked input lines are edited per run. |
+| `scripts/spike_record.py` | Builds the spike record inside the Akamai MCP Server's `execute` sandbox, plus `report`: the answer's fixed sections as ready-made text (headline, data quality, episode table, codes, change-history windows, the record's heading) next to the `record` itself, which stays plain JSON in `execute`'s output so it can be pasted without un-escaping. The record holds the required `follow_ups` with their inputs. The agent pastes `report` and `record` unchanged and writes only a short Analysis, so answers match across models. Only the five marked input lines are edited per run. |
 | `agents/openai.yaml` | Codex metadata: display name, default prompt, MCP dependency on the server named `akamai-mcp`. |

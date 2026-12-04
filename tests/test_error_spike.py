@@ -85,7 +85,11 @@ def run(model, hostname="www.example.com", window_end=None, days=1, error_class=
     g = {"call_tool": fake}
     with mock.patch("time.time", return_value=NOW):
         exec(compile(src, str(SCRIPT), "exec"), g)
-    return g["result"], fake
+    fake.result = r = g["result"]
+    if r["status"] == "OK":  # {"status", "report", "record"}: flatten so cases read the record's fields
+        assert set(r) == {"status", "report", "record"}, set(r)
+        r = dict(r["record"], report=r["report"])
+    return r, fake
 
 
 def steady(hits=100_000, rate=0.0001):
@@ -107,11 +111,33 @@ def with_events(base, events):
     return m
 
 
+def invariants(rec):
+    """Consistency checks every OK record must pass (moved out of the script to fit execute's size limit)."""
+    eps, aw, b = rec["episodes"], rec["analyzed_window"], rec["baseline"]
+    st = [e["possible_rise_start"] for e in eps]
+    checks = [(rec["episode_count"] != len(eps) + rec["episodes_not_listed"], "episode count"),
+        (st != sorted(st), "episode order"),
+        (rec["conclusion"] != ("inconclusive" if rec["inconclusive_reasons"] else "impact_threshold_crossed"
+            if rec["impact_episode_count"] else "elevated_below_impact_threshold"
+            if rec["episode_count"] else "no_increase_detected"), "conclusion"),
+        (b["source"] == "window_fallback" and b["reliable"], "fallback marked reliable"),
+        (aw["buckets_with_rows"] + aw["buckets_without_rows"] != aw["buckets_expected"], "bucket counts")]
+    for e in eps:
+        o, f = e["onset_interval"], e["first_impact_bucket"]
+        checks += [(e["errors"] > e["hits"], "errors > hits"),
+            (o["earliest"] and not o["earliest"] < e["possible_rise_start"] < o["latest"], "onset interval"),
+            (f and f < e["possible_rise_start"], "impact before rise"),
+            (e["crossed_impact_threshold"] != (f is not None), "impact flag"),
+            ((e["zoom"] is not None) != rec["granularity_may_hide_bursts"], "zoom windows")]
+    return sorted({m for c, m in checks if c})
+
+
 class ErrorSpikeCases(unittest.TestCase):
 
     def assertValid(self, r):
-        self.assertNotIn("problems", r, r.get("problems"))
         self.assertIn(r["status"], ("OK", "INCOMPLETE"), r)
+        if r["status"] == "OK":
+            self.assertEqual(invariants(r), [])
 
     def test_normal_traffic_has_no_increase(self):
         r, _ = run(steady(), window_end="2026-12-02T06:00:00Z")
@@ -299,7 +325,15 @@ class ErrorSpikeCases(unittest.TestCase):
         # ... and the record shows they're a pattern: the reference week had them at the same share
         self.assertAlmostEqual(r["elevated_bucket_share"], 1 / 37, delta=0.01)
         self.assertAlmostEqual(r["reference"]["elevated_bucket_share"], 1 / 37, delta=0.01)
+        self.assertEqual(r["recurring_bursts"], "none")  # under 5% of buckets: too rare to call a pattern
         self.assertEqual(r["policy"]["smallest_detectable_multiple_range"], [2.0, 2.0])
+
+    def test_frequent_bursts_are_called_recurring_in_the_report(self):
+        def m(t):  # 1M requests, 0.05% errors, 3x bursts in 1 bucket of 8 (12.5%), the same in the reference
+            return (1_000_000, 1_500 if (t // 300) % 8 == 0 else 500, 0)
+        r, _ = run(m, window_end="2026-12-02T06:00:00Z")
+        self.assertEqual(r["recurring_bursts"], "recurring")
+        self.assertIn("**Recurring bursts:** 12.5% of this window's buckets", r["report"]["head"])
 
     def test_incident_in_reference_does_not_hide_a_new_one(self):
         inc = lambda t, x: (x[0], 5_000, 0)
@@ -456,16 +490,77 @@ class ErrorSpikeCases(unittest.TestCase):
         self.assertEqual(r["earliest_analyzable_start"], "2026-09-09T00:00:00Z")
 
 
+class Report(unittest.TestCase):
+    """The ready-made answer text, and the follow-up runs the record asks for."""
+
+    def model(self):
+        return with_events(steady(), [("2026-12-02T03:00:00Z", "2026-12-02T03:15:00Z", lambda t, x: (x[0], 3_000, 0)),
+                                      ("2026-12-02T04:00:00Z", "2026-12-02T04:05:00Z", lambda t, x: (x[0], 60, 0))])
+
+    def test_report_matches_the_record(self):
+        import json
+        r, fake = run(self.model(), window_end="2026-12-02T06:00:00Z")
+        rep = r["report"]
+        self.assertTrue(rep["head"].startswith("**www.example.com, 2026-12-01 06:00Z to 2026-12-02 06:00Z (5-minute "
+                                               "buckets), 5xx: the error rate rose above its baseline and crossed"))
+        rows = [l for l in rep["head"].splitlines() if l.startswith("| ") and "Possible rise start" not in l]
+        self.assertEqual(len(rows), len(r["episodes"]))
+        self.assertIn("| **2026-12-02 03:00Z** | 2026-12-02 02:55Z to 2026-12-02 03:05Z | 2026-12-02 03:00Z |", rep["head"])
+        # one change-history window per impact episode, copied from the record
+        nxt = [l for l in rep["next_step"].splitlines() if l.startswith("| 2026")]
+        impact = [e for e in r["episodes"] if e["crossed_impact_threshold"]]
+        self.assertEqual(nxt, [f"| 2026-12-02 03:00Z | {impact[0]['change_window']['end']} | "
+                               f"{impact[0]['change_window']['days']} |"])
+        # the record is returned as its own JSON value, next to the report text
+        self.assertEqual(rep["record_heading"], "## Spike record")
+        self.assertEqual(json.loads(json.dumps(fake.result["record"])), {k: v for k, v in r.items() if k != "report"})
+
+    def test_hourly_run_asks_for_a_zoom_with_ready_inputs_and_the_zoom_renders_as_follow_up(self):
+        first, _ = run(self.model(), window_end="2026-12-02T06:00:00Z", days=7)
+        self.assertEqual(len(first["follow_ups"]), 1)
+        z = first["follow_ups"][0]
+        self.assertEqual((z["type"], z["REFERENCE_END"]), ("zoom", first["reference"]["end"]))
+        zoom, _ = run(self.model(), window_end=z["WINDOW_END"], days=z["WINDOW_DAYS"], reference_end=z["REFERENCE_END"])
+        self.assertEqual(zoom["follow_ups"], [])
+        self.assertTrue(zoom["report"]["head"].startswith("## Follow-up: 5-minute zoom"))
+        self.assertTrue(zoom["report"]["record_heading"].startswith("### Follow-up record: zoom"))
+        self.assertEqual(zoom["conclusion"], "impact_threshold_crossed")  # 3% for 15 minutes, hidden in the hour
+
+    def test_episode_at_window_start_asks_for_a_widen(self):
+        m = with_events(steady(), [("2026-12-01T00:00:00Z", "2026-12-01T08:00:00Z", lambda t, x: (x[0], 3_000, 0))])
+        r, _ = run(m, window_end="2026-12-02T06:00:00Z", days=1)
+        self.assertTrue(r["episodes"][0]["onset_before_window"])
+        self.assertEqual(r["follow_ups"], [{"type": "widen", "WINDOW_END": "2026-12-02T06:00:00Z", "WINDOW_DAYS": 2.0,
+                                            "REFERENCE_END": None}])
+
+    def test_no_increase_has_no_episodes_or_next_step(self):
+        r, _ = run(steady(), window_end="2026-12-02T06:00:00Z")
+        self.assertIn("no bucket passed the elevation test", r["report"]["head"])
+        self.assertNotIn("## Episodes", r["report"]["head"])
+        self.assertEqual(r["report"]["next_step"], "")
+
+    def test_inconclusive_calls_nothing_elevated(self):
+        new = lambda t: self.model()(t) if t >= ts("2026-12-01T00:00:00Z") else None  # no traffic before the window
+        r, _ = run(new, window_end="2026-12-02T06:00:00Z")
+        self.assertEqual(r["conclusion"], "inconclusive")
+        self.assertNotIn("## Episodes", r["report"]["head"])
+        self.assertIn("No reliable baseline (insufficient_reference)", r["report"]["head"])
+        self.assertEqual(r["follow_ups"], [])
+        self.assertEqual(r["report"]["next_step"], "")
+
+
 class DefaultPolicy(unittest.TestCase):
     """The shipped policy: rate >= 2x the UTC-hour baseline, with more errors than chance gives 1 time in 10,000."""
 
     def small_noisy(self, t):  # 22k requests per 5 min at ~1% errors, swinging to 2.5% one bucket in 20
         return (22_000, 550 if (t // 300) % 20 == 0 else 220, 0)
 
-    def test_small_noisy_hostname_swings_are_flagged_and_shown_as_recurring(self):
+    def test_small_noisy_hostname_swings_are_flagged_as_impact(self):
         r, _ = run(self.small_noisy, window_end="2026-12-02T06:00:00Z", policy={})
         self.assertEqual(r["conclusion"], "impact_threshold_crossed")  # 1% -> 2.5% is 2.5x and +1.5 points
-        self.assertAlmostEqual(r["elevated_bucket_share"], r["reference"]["elevated_bucket_share"], delta=0.01)
+        # Impact episodes are never folded into "recurring bursts", which count only below-impact buckets.
+        self.assertEqual(r["elevated_bucket_share"], 0)
+        self.assertEqual(r["recurring_bursts"], "none")
 
     def test_a_smaller_swing_is_not_flagged(self):
         swing = lambda t: (22_000, 400 if (t // 300) % 20 == 0 else 220, 0)  # 1.8x: below doubling
