@@ -38,11 +38,13 @@ Check these when a call fails:
 | No time at all | `None` | `7` (the default: the past week) |
 | "Past/last N minutes, hours, days or weeks" | `None` | N converted to days |
 | "Since <time>" | `None` | now − that time |
-| "Between A and B" | B | B − A |
+| "Between <time A> and <time B>" | B | B − A |
 | "Around <time>" | that time + 3 h (`None` if that's in the future) | `12/24` |
-| "On <date>", "yesterday" | midnight after that day | `1` |
+| "On <date>", "yesterday" (a date, no time) | midnight after that day | `1` |
+| "From <date A> to <date B>" (dates, no times) | midnight after B | days from A through B, both included |
 
-- A clock time without a timezone: ask for the timezone before running. A date without a time: use the UTC day, and say so.
+- **A date without a time covers the whole day, 00:00 to 23:59 UTC.** A range of dates includes both end days. For example, "November 18th to November 19th" is `WINDOW_END = "2026-11-20T00:00:00Z"` and `WINDOW_DAYS = 2`: Nov 18 00:00 to Nov 19 23:59 UTC. A date without a year is the most recent one in the past. State the window you analyzed in the headline, with both ends in UTC.
+- A clock time without a timezone: ask for the timezone before running.
 
 **What's possible.** Compare the request with these limits before running. If the window that can be analyzed differs from the one the user asked for, say so in one line before the result: what they asked for, what isn't possible and why, and what was analyzed instead. Never swap the window silently.
 
@@ -73,7 +75,7 @@ The script has a marked block at the top with five lines: `HOSTNAME`, `WINDOW_EN
 
 1. **Main run** with the window above and `REFERENCE_END = None`.
 2. **Follow-up runs**, at most two in total, only when the record calls for them:
-   - **Zoom:** only when `granularity_may_hide_bursts` is `true`. Each episode then has a `zoom` object with ready-made 5-minute windows. Pick the episode that matters (the one the user asked about, else the first impact episode, else the one with the largest `excess_errors`) and choose:
+   - **Zoom: required** when `granularity_may_hide_bursts` is `true` and there is at least one episode. Make at least one zoom run; don't skip it because the main run looks clear enough. Each episode then has a `zoom` object with ready-made 5-minute windows. Pick the episode that matters (the one the user asked about, else the first impact episode, else the one with the largest `excess_errors`) and choose:
      - `zoom.peak`, when the conclusion is `elevated_below_impact_threshold`. An hourly or daily bucket averages a short burst over the whole bucket, so a burst that crosses the threshold in 5 minutes can look below it.
      - `zoom.impact`, to pin down when the impact threshold was crossed.
      - `zoom.onset`, to pin down when the rise began (the user wants to know what changed, or when it started).
@@ -140,7 +142,8 @@ Build the analysis only from the record. Read it this way:
   - `first_impact_bucket` is when the impact threshold was first crossed. Report it separately.
   - A rise too small to pass the elevation test may have started before `onset_interval.earliest`.
   - `onset_interval.earliest: null` means the onset is unknown: it was before the window (`onset_before_window`) or after a bucket with no rows (`onset_after_missing_rows`).
-- **Recurring bursts.** Compare `elevated_bucket_share` (the share of the window's buckets that were elevated) with `reference.elevated_bucket_share` (the same share in the reference week). If both are above about 5% and within a factor of 2 of each other, the Hostname's errors come in recurring bursts that were already there the week before. Say so in one sentence, and give both shares. The bursts are still real errors: report the episodes, and don't call them noise or normal. If the window's share is much higher than the reference's, say the bursts became more frequent.
+- **Recurring bursts.** Compare `elevated_bucket_share` (the share of the window's buckets that were elevated) with `reference.elevated_bucket_share` (the same share in the reference week). If both are above about 5% and within a factor of 2 of each other, the Hostname's elevated episodes that stayed below the impact threshold are recurring bursts that were already there the week before. Say so in one sentence, and give both shares. The bursts are still real errors: report them, and don't call them noise or normal. If the window's share is much higher than the reference's, say the bursts became more frequent.
+  - This applies only to episodes below the impact threshold. Report every impact episode on its own, before the recurring-bursts sentence, and never describe it as part of the recurring pattern.
 - **Each episode.** Give:
   - `end`, or "still ongoing" if `ongoing_at_window_end`.
   - `error_rate_pct` and `peak_rate_pct` next to the baseline, `peak_vs_baseline`, and `excess_errors`.

@@ -74,7 +74,7 @@ The Akamai MCP Server is in private beta, so ask your Akamai contact for its URL
 /error-spike www.example.com
 ```
 
-- **Window.** By default, the skill checks the past week. Add "past 2 days", "past hour", "between A and B" or "around <time>" to change it. The bucket size follows from the window length: up to 2 days → 5 minutes, up to 14 → hourly, longer → daily.
+- **Window.** By default, the skill checks the past week. Add "past 2 days", "past hour", "between A and B" or "around <time>" to change it. A date without a time covers the whole UTC day (00:00 to 23:59), and a range of dates includes both end days: "November 18th to November 19th" is Nov 18 00:00 to Nov 19 23:59 UTC. The bucket size follows from the window length: up to 2 days → 5 minutes, up to 14 → hourly, longer → daily.
 - **What's possible.** The last 15 minutes can't be analyzed because that data is still arriving, so "past 5 minutes" isn't possible. The skill says so and checks the past hour instead, which ends 15 minutes ago. A window can reach back at most 85 days: the report keeps 92, and the comparison needs the 7 days before the window. Whenever the analyzed window differs from the requested one, the skill says what changed and why.
 - **5xx or 4xx.** By default, the skill tracks 5xx errors. Add the word `4xx` to track 4xx instead.
 - **In Codex**, mention `$error-spike` and name the Hostname.
