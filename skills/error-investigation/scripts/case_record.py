@@ -134,8 +134,17 @@ def network_check(stated, ver, prod, stg):
     return out
 
 
+def parse_waf_details(details):
+    """wafDetails is pipe-separated with empty fields, policy first: 'pol|rule|' (seen in live translations)
+    or 'pol||rule'. The policy is the first field, the rule the first non-empty field after it."""
+    fields = [f.strip() for f in (details or "").split("|")]
+    policy_id = fields[0] if fields else ""
+    rule_id = next((f for f in fields[1:] if f), "")
+    return policy_id, rule_id
+
+
 def waf_block(res):
-    policy_id, _, rule_id = res["wafDetails"].partition("||")
+    policy_id, rule_id = parse_waf_details(res["wafDetails"])
     cm = re.search(r"configs/(\d+)/versions/(\d+)", res.get("wafDetailsUrl") or "")
     w = {"security_config_id": int(cm.group(1)) if cm else None,
          "security_config_name": None,

@@ -158,6 +158,22 @@ class CaseRecord(unittest.TestCase):
         self.assertIsNone(w["lookup_error"])
         self.assertTrue(w["network_check"]["consistent"])
 
+    def test_waf_details_formats_parse_to_clean_ids(self):
+        # 'pol|rule|' is the live format (Edge Diagnostics, 2026-12-09); 'pol||rule' must keep working.
+        for details in ("p5e1_144783|3990001|", "p5e1_144783||3990001", "p5e1_144783|3990001"):
+            fake = FakeApi(result=dict(WAF_RESULT, wafDetails=details))
+            r, _ = run(fake, request_id=77)
+            w = r["waf"]
+            self.assertEqual((w["policy_id"], w["rule_id"]), ("p5e1_144783", 3990001), details)
+            sent = {name: p for name, p in fake.calls if name.startswith("aap_manage_")}
+            self.assertEqual(sent["aap_manage_security_policies"]["policy_id"], "p5e1_144783", details)
+            self.assertEqual(sent["aap_manage_custom_rules"]["rule_id"], 3990001, details)
+            self.assertIsNone(w["lookup_error"], details)
+
+    def test_waf_details_with_policy_only_has_no_rule(self):
+        r, _ = run(FakeApi(result=dict(WAF_RESULT, wafDetails="pol_1||")), request_id=77)
+        self.assertEqual((r["waf"]["policy_id"], r["waf"]["rule_id"]), ("pol_1", None))
+
     def test_request_that_ran_on_staging_is_flagged(self):
         r, _ = run(FakeApi(prod=8, stg=9), request_id=77)
         self.assertIs(r["waf"]["network_check"]["consistent"], False)
